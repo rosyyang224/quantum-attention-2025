@@ -9,6 +9,7 @@ from qiskit_aer import AerSimulator
 from qiskit_ibm_runtime.fake_provider import FakeMarrakesh
 from qiskit_ibm_runtime import QiskitRuntimeService, SamplerV2 as Sampler 
 from qiskit_ibm_runtime.options.sampler_options import SamplerOptions
+from exploratory.mps_adapter import MPSCompression
 here = os.path.dirname(__file__)
 # Go up one level to quantum-transformer, and add that:
 repo_pkg = os.path.abspath(os.path.join(here, os.pardir))
@@ -160,48 +161,55 @@ def harvest_sampler_results(job, md, bigD, T0=None):  # many circuits
 
     return bigD
 
-def quantum_dot_product_vectorized(Q, K):
+def quantum_dot_product_vectorized(Q, K, compressor=None):
     batch, seq_len, features = Q.shape
-    
+
     # Convert to numpy
     Q_np = Q.detach().numpy() if hasattr(Q, 'detach') else Q
     K_np = K.detach().numpy() if hasattr(K, 'detach') else K
-    
+
+    # Optional compression step
+    if compressor is not None:
+        Q_np = compressor.compress_batch(Q_np)
+        K_np = compressor.compress_batch(K_np)
+
+    # Compression may change feature dimension
+    batch, seq_len, features = Q_np.shape
+
     total_pairs = batch * seq_len * seq_len
     nq_addr = int(np.ceil(np.log2(max(1, total_pairs))))
     max_entries = 2**nq_addr
 
     print(f"Computing Q·K^T with shape ({batch}, {seq_len}, {seq_len})")
+    print(f"Feature dimension used: {features}")
     print(f"Total pairs needed: {total_pairs}")
     print(f"Using nq_addr: {nq_addr}")
 
     # Prepare input data: shape (max_entries, 2, features)
     inp_udata = np.zeros((max_entries, 2, features))
-    
+
     pair_idx = 0
     for b in range(batch):
-        for i in range(seq_len):  # Q rows
-            for j in range(seq_len):  # K rows
+        for i in range(seq_len):
+            for j in range(seq_len):
                 if pair_idx < max_entries:
-                    inp_udata[pair_idx, 0, :] = Q_np[b, i, :]  # Q[b,i,:]
-                    inp_udata[pair_idx, 1, :] = K_np[b, j, :]  # K[b,j,:]
+                    inp_udata[pair_idx, 0, :] = Q_np[b, i, :]
+                    inp_udata[pair_idx, 1, :] = K_np[b, j, :]
                 pair_idx += 1
 
-    # Quantum evaluation - ADD the missing parameters
     qm = QuantumMultiXY(
         shots=3200000,
         nq_addr=nq_addr,
         nq_data=2,
     )
-    
+
     element_products = qm.evaluate(inp_udata)
 
-    # Sum to get dot products: Q[b,i,:] · K[b,j,:]
+    # Sum over feature dimension to get dot products
     dot_products = np.sum(element_products[:total_pairs, 0, :], axis=-1)
 
-    # Reshape to attention matrix
     attention_scores = dot_products.reshape(batch, seq_len, seq_len)
-    
+
     return torch.tensor(attention_scores, dtype=torch.float32)
 
 def test_quantum_vs_classical_dot_batched():
@@ -217,14 +225,28 @@ def test_quantum_vs_classical_dot_batched():
     S_classical = torch.einsum('bij,bkj->bik', Q, K)
     print("Classical dot product matrix:\n", S_classical[0])
     print(S_classical.shape)
-    # Quantum dot product (per batch)
-    # S_quantum = quantum_dot_product(Q, K)
-    S_quantum = quantum_dot_product_vectorized(Q, K)  # shape: (batch, seq_len, seq_len)
-    print("Quantum dot product matrix:\n", S_quantum[0])
+    # Quantum dot product (baseline)
+    S_quantum = quantum_dot_product_vectorized(Q, K, compressor=None)
+    print("Quantum dot product matrix (no compression):\n", S_quantum[0])
     print(S_quantum.shape)
+
+    # Quantum dot product (with compression)
+    compressor = MPSCompression(tensor_shape=(2, 5), out_dim=6)
+    S_quantum_mps = quantum_dot_product_vectorized(Q, K, compressor=compressor)
+    print("Quantum dot product matrix (with compression):\n", S_quantum_mps[0])
+    print(S_quantum_mps.shape)
     # Compare
     diff = S_quantum - S_classical
     print("Difference (Quantum - Classical):\n", diff)
+    # Compare compressed quantum vs classical
+    diff_mps = S_quantum_mps - S_classical
+    mae_mps = diff_mps.abs().mean().item()
+    max_err_mps = diff_mps.abs().max().item()
+    success_rate_mps = (diff_mps.abs() < 0.07).float().mean().item()
+
+    print(f"MPS mean absolute error: {mae_mps:.4f}")
+    print(f"MPS max absolute error: {max_err_mps:.4f}")
+    print(f"MPS success rate (|diff| < 0.07): {success_rate_mps*100:.1f}%")
     mae = diff.abs().mean().item()
     max_err = diff.abs().max().item()
     success_rate = (diff.abs() < 0.07).float().mean().item()
