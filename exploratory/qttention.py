@@ -9,7 +9,7 @@ from qiskit_aer import AerSimulator
 from qiskit_ibm_runtime.fake_provider import FakeMarrakesh
 from qiskit_ibm_runtime import QiskitRuntimeService, SamplerV2 as Sampler 
 from qiskit_ibm_runtime.options.sampler_options import SamplerOptions
-from exploratory.mps_adapter import MPSCompression
+from mps_adapter import MPSCompression
 here = os.path.dirname(__file__)
 # Go up one level to quantum-transformer, and add that:
 repo_pkg = os.path.abspath(os.path.join(here, os.pardir))
@@ -198,7 +198,7 @@ def quantum_dot_product_vectorized(Q, K, compressor=None):
                 pair_idx += 1
 
     qm = QuantumMultiXY(
-        shots=3200000,
+        shots=5000,
         nq_addr=nq_addr,
         nq_data=2,
     )
